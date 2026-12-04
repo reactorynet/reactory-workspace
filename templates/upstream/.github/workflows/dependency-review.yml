@@ -1,6 +1,11 @@
 # Managed by reactory-workspace `seed` (policy: public-upstream).
 # Fails a pull request that adds a dependency with a known high/critical
 # vulnerability or a disallowed licence. Free on public repositories.
+#
+# Repository variables, so a mirror or fork can run CI on its own runners or
+# rely on its own security scanning. With none set, nothing changes.
+#   CI_RUNNER                    runner label (default: ubuntu-latest)
+#   UPSTREAM_SECURITY_WORKFLOWS  "off" skips this workflow (default: on)
 name: Dependency review
 
 on:
@@ -12,7 +17,8 @@ permissions:
 
 jobs:
   dependency-review:
-    runs-on: ubuntu-latest
+    if: vars.UPSTREAM_SECURITY_WORKFLOWS != 'off'
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     permissions:
       contents: read
       pull-requests: write
