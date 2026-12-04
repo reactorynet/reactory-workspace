@@ -1,6 +1,13 @@
 # Managed by reactory-workspace `seed` (policy: public-upstream).
 # OpenSSF Scorecard: weekly supply-chain posture check, results in the
 # repository's code-scanning tab. Public repositories only.
+#
+# Repository variable, so a mirror or fork can rely on its own security
+# scanning. With it unset, nothing changes.
+#   UPSTREAM_SECURITY_WORKFLOWS  "off" skips this workflow (default: on)
+# The runner stays a literal GitHub-hosted label, unlike CodeQL and dependency
+# review: the Scorecard API rejects published results from a job whose
+# runs-on is anything but a GitHub-hosted Ubuntu label, expressions included.
 name: OpenSSF Scorecard
 
 on:
@@ -14,6 +21,7 @@ permissions: read-all
 
 jobs:
   analysis:
+    if: vars.UPSTREAM_SECURITY_WORKFLOWS != 'off'
     runs-on: ubuntu-latest
     permissions:
       security-events: write
