@@ -15,6 +15,7 @@ Reactory server keeps modules under `src/modules/`.
 |---|---|
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | How the configuration drives the tool, repo composition, remotes, sync flow, bootstrap, adding another enterprise (Mermaid diagrams) |
 | [docs/SECURITY.md](docs/SECURITY.md) | Trust boundaries, risk register, hardening the public upstream (audit findings, control chain), what the tool enforces vs. process controls |
+| [docs/BUILD_AND_DEPLOYMENT.md](docs/BUILD_AND_DEPLOYMENT.md) | How the server and client app images are built from a checkout, published and deployed: build profile, server and client pipelines, plugins on the CDN, release flow, what changes upstream (Mermaid diagrams) |
 | `enterprises/<name>/docs/` | Each enterprise's own decision records live in its configuration repo, not here |
 | [AGENTS.md](AGENTS.md) | The short version for agents and new contributors: prerequisites, the rules (no pushes to default branches, merge methods, reviews, managed files), common tasks |
 
