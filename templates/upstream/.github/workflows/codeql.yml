@@ -1,5 +1,10 @@
 # Managed by reactory-workspace `seed` (policy: public-upstream).
 # CodeQL is free on public repositories. Actions are pinned to commit SHAs.
+#
+# Repository variables, so a mirror or fork can run CI on its own runners or
+# rely on its own security scanning. With none set, nothing changes.
+#   CI_RUNNER                    runner label (default: ubuntu-latest)
+#   UPSTREAM_SECURITY_WORKFLOWS  "off" skips this workflow (default: on)
 name: CodeQL
 
 on:
@@ -16,7 +21,8 @@ permissions:
 jobs:
   analyze:
     name: Analyze ({{codeql_languages}})
-    runs-on: ubuntu-latest
+    if: vars.UPSTREAM_SECURITY_WORKFLOWS != 'off'
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     permissions:
       security-events: write
       contents: read
