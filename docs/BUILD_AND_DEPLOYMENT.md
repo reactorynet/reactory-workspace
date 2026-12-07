@@ -7,7 +7,7 @@ own names (registry, cluster, hosts, CI runners) go in `enterprises/<name>/docs/
 Mermaid and render on GitHub.
 
 **Status: proposed, December 2026.** Parts of this exist today and parts are being built. Section
-8 lists what changes and in what order.
+9 lists what changes and in what order.
 
 ## Terms
 
@@ -78,7 +78,60 @@ Three rules hold throughout:
   cluster (config maps and a secret store). Client builds compile their values into public
   JavaScript, so nothing secret may ever be one of them.
 
-## 2. What goes into the server image
+## 2. The build profile
+
+`enterprises/<name>/build-profile.json`, one per enterprise. `enterprise init` copies the example
+in `templates/enterprise/build-profile.json`. The CI workflows read it with `jq`, so it is strict
+JSON: comments are `"// key"` entries, never inside an object that CI passes on whole.
+
+| Field | Content | Used for |
+|---|---|---|
+| `org` | The org key (in `profile.json`) whose repositories CI checks out | Every commit must exist there |
+| `server.config`, `server.env` | `bin/build.sh <config> <env>`. The config id is also the image's top folder | Prepare job, build env file `config/<config>/.env.<env>` |
+| `server.image` | Registry repository of the server image | Image job |
+| `server.data` | Commit of `reactory-data` | Prepare job |
+| `server.pins` | `modules`, `clients`, `plugins`: key to full commit | `bin/install-modules.sh --pins`, which also writes the enabled lists |
+| `server.catalogues` | Catalogue entries for keys the public catalogues lack or that come from elsewhere | Written as the private catalogues, `available-private.json` |
+| `server.build_env` | Extra non-secret values for the build env file | Prepare job |
+| `client.apps.<key>` | `env`, `image`, `values` (the `REACT_APP_*` values) and `ci_secrets` | One client build and image per app |
+
+How the prepare jobs use it:
+
+```bash
+jq '.server.pins' build-profile.json > pins.json
+jq '.server.catalogues.modules // []' build-profile.json > src/modules/available-private.json
+jq '.server.catalogues.clients // []' build-profile.json > src/data/clientConfigs/available-private.json
+jq '.server.catalogues.plugins // []' build-profile.json > "$REACTORY_DATA/plugins/available-private.json"
+REACTORY_GITHUB_ORG=<build org> bin/install-modules.sh --pins pins.json --https \
+  --enabled "$(jq -r '.server.config' build-profile.json)"
+
+# client, for each app: one KEY=value line per value, then one per CI secret
+jq -r --arg app "$APP" '.client.apps[$app].values | to_entries[] | "\(.key)=\(.value)"' \
+  build-profile.json > "config/env/$APP/.env.$ENV"
+```
+
+- **One plugin folder.** `install-modules.sh` installs plugins into `$REACTORY_PLUGINS` when it is
+  set and into `$REACTORY_DATA/plugins` otherwise, and reads the plugin catalogues from there. CI sets
+  neither to anything but the `reactory-data` checkout it builds from.
+- **Pinned, in the build org.** Every pin is a full commit. URLs in the upstream organisation are
+  moved to the build org, as `REACTORY_GITHUB_ORG` does, so every pinned repository must be
+  mirrored there.
+- **What is pinned is what is enabled.** `reactory-core` and the `reactory` client config are part
+  of the server repository and are never pinned; they are always enabled.
+- **No secrets.** Names that look like credentials (`PASSWORD`, `SECRET`, `TOKEN` and the like) are
+  refused in `values` and `build_env`. A client value that must stay out of git goes in
+  `ci_secrets`, which names the CI secret that holds it. It is public once compiled in.
+- **The server must agree.** A tenant's public key and anonymous user are settings the server reads
+  from its environment (`<KEY>_CLIENT_PUBLIC_KEY`, `<KEY>_ANONUSER_EMAIL`, `<KEY>_ANONUSER_PASSWORD`,
+  or the `REACTORY_APPLICATION_ANONUSER_*` fallbacks). The client app compiles the same values in, so
+  the GitOps repo sets them to what the build profile says.
+
+To change it: `bin/reactory-repos build-profile pin` moves pins to the head of each repository's
+default branch (`-n` to see what would move, `--only <key>` for one). `build-profile check` confirms
+that the file is valid and that every commit exists in the build org, and lists the pins that are
+behind. Then a PR in the enterprise config repo, and a manual run of the CI workflows (section 7).
+
+## 3. What goes into the server image
 
 ```mermaid
 flowchart TB
@@ -103,7 +156,7 @@ form widget bundles into `plugins/__runtime__/lib` and copies the client-core bu
 checkout first. Modules can add
 their own steps with `build/pre-build.sh`, `build/post-build.sh` and `build/build.rsync`.
 
-## 3. Server pipeline
+## 4. Server pipeline
 
 ```mermaid
 flowchart LR
@@ -147,7 +200,7 @@ flowchart LR
 - The image labels record the server commit and the build profile commit, so any image can be
   traced back to its inputs.
 
-## 4. Client pipeline
+## 5. Client pipeline
 
 One image per client app. The client is the same code for every app; the app's build values make
 it a different app.
@@ -172,7 +225,7 @@ flowchart LR
   by construction: API and CDN addresses, client key, title, theme.
 - A change to the API host needs new client images, because the address is compiled in.
 
-## 5. Plugins and the CDN
+## 6. Plugins and the CDN
 
 The server serves `/cdn/*` from its data folder (`APP_DATA_ROOT`). Two kinds of client-side
 plugin end up there, and both are built by the server pipeline and shipped inside the server image.
@@ -207,7 +260,7 @@ flowchart TB
 - Deploying a plugin change means building a new server image. There is no separate plugin
   release.
 
-## 6. Release and deployment
+## 7. Release and deployment
 
 ```mermaid
 sequenceDiagram
@@ -238,7 +291,7 @@ sequenceDiagram
   there is a short outage on each deploy. Running several pods needs shared storage and the
   checks in the enterprise's requirements document.
 
-## 7. Running
+## 8. Running
 
 ```mermaid
 flowchart LR
@@ -257,7 +310,7 @@ flowchart LR
 Where each store runs (pods or managed services), the hosts and the egress rules are the
 enterprise's choice, recorded in its own docs.
 
-## 8. What changes, in order
+## 9. What changes, in order
 
 | Step | Where | Change | Why |
 |---|---|---|---|
@@ -269,13 +322,13 @@ enterprise's choice, recorded in its own docs.
 | 1 | Devops, upstream | The Dockerfile runs as a non-root user, has a start command and a health check, and keeps one copy of the data folder | Container policies reject root images without a health check; the data is copied twice today |
 | 1 | Server, upstream | The build smoke test fails when the build fails | It passes today while producing an image without compiled code |
 | 1 | Client, upstream | A per-app build from env values that CI writes | The env files are generated by a running server today |
-| 2 | Enterprise config repo | The build profile, with an example in `templates/enterprise/` | One place for pins and client app values |
+| 2 | Enterprise config repo | The build profile (section 2), with an example in `templates/enterprise/` and `bin/reactory-repos build-profile check \| pin` | One place for pins and client app values |
 | 3 | Mirror repos | The server and client CI workflows | Publish the images |
-| 4 | GitOps repo | Plugin refresh in the server's init container, real image tags | Section 5 |
+| 4 | GitOps repo | Plugin refresh in the server's init container, real image tags | Section 6 |
 
 Step 1 lands upstream first and reaches the mirrors by merge. Nothing in it names an enterprise.
 
-## 9. Open questions
+## 10. Open questions
 
 - Does the form widget compile need a database or Redis? If it does, the prepare job gets service
   containers; if not, nothing more is needed.
