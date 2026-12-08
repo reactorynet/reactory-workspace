@@ -112,7 +112,7 @@ each client app's public build values. The format and how CI reads it are in
 [docs/BUILD_AND_DEPLOYMENT.md §2](docs/BUILD_AND_DEPLOYMENT.md#2-the-build-profile).
 
 ```bash
-bin/reactory-repos build-profile check            # valid, and every pinned commit exists in the build org
+bin/reactory-repos build-profile check            # valid, every pinned commit exists in the build org, mirrors hold upstream's head
 bin/reactory-repos build-profile pin -n           # which pins are behind their default branch
 bin/reactory-repos build-profile pin              # ... move them, then check, commit and open a PR
 bin/reactory-repos build-profile pin --only reactory-reactor   # one pin
@@ -122,6 +122,14 @@ bin/reactory-repos build-profile pin --only reactory-reactor   # one pin
 repositories in the org the profile names, the way CI resolves them: the
 public catalogue, the profile's own catalogue entries on top, and upstream
 URLs moved to that org.
+
+For every pin that was moved from upstream, `check` also asks the mirror
+whether it contains upstream's default-branch head commit, and warns
+`mirror lacks upstream <branch> head <sha>` when it does not. A pin can be the
+head of the mirror's `main` while that branch holds none of the module's code
+(a repository created empty and never imported); `sync --to <org> --pr`, or
+`bootstrap` for a repository never imported, brings the mirror level, then
+`pin`. Repositories native to the enterprise are not compared.
 
 ### Fresh machine
 
