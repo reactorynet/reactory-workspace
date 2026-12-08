@@ -1652,14 +1652,40 @@ class GithubReader:
         status, data = gh_api("GET", f"repos/{full}/commits/{info.get('default_branch', 'main')}")
         return data.get("sha") if status == 200 and isinstance(data, dict) else None
 
+    def has_commit(self, full: str, sha: str) -> Optional[bool]:
+        """True if the commit is in the repository, False if not, None if GitHub did not say."""
+        status, _ = gh_api("GET", f"repos/{full}/commits/{sha}")
+        if status == 200:
+            return True
+        if status in (404, 422):
+            return False
+        return None
 
-def resolve_build_profile_repos(ws: Workspace, bp: dict, gh: GithubReader) -> Tuple[Dict[Tuple[str, str], Optional[str]], List[str]]:
+    def mirror_history(self, mirror: str, upstream: str) -> Optional[str]:
+        """A warning when the mirror does not contain upstream's default-branch head, else None. A pin can be the
+        head of the mirror's own branch while that branch holds none of upstream's history (a repo created
+        empty, then never imported), so `commit_state` alone does not catch it."""
+        info = self.repo(upstream)
+        if info is None or self.repo(mirror) is None:
+            return None                                      # nothing to compare; commit_state reports the mirror
+        branch = info.get("default_branch", "main")
+        head = self.head(upstream)
+        if head is None:
+            return f"cannot read {upstream} {branch} head"
+        if self.has_commit(mirror, head) is False:
+            return f"mirror lacks upstream {branch} head {head[:7]}: behind upstream or never imported"
+        return None
+
+
+def resolve_build_profile_repos(ws: Workspace, bp: dict, gh: GithubReader) -> Tuple[Dict[Tuple[str, str], Optional[str]], Dict[Tuple[str, str], str], List[str]]:
     """Map every pin ((section, key), and ('data', 'reactory-data')) to owner/repo in the build org, the way CI does:
-    the public catalogue, overlaid by the profile's catalogues, with upstream URLs moved to the build org."""
+    the public catalogue, overlaid by the profile's catalogues, with upstream URLs moved to the build org.
+    Also returns, for the pins that were moved from upstream, the upstream owner/repo they mirror."""
     org = ws.orgs[bp["org"]]
     srv = bp["server"]
     problems: List[str] = []
     out: Dict[Tuple[str, str], Optional[str]] = {}
+    upstream: Dict[Tuple[str, str], str] = {}
 
     def org_repo(inventory_name: str) -> Optional[str]:
         r = next((x for x in ws.repos if x.name == inventory_name), None)
@@ -1668,6 +1694,10 @@ def resolve_build_profile_repos(ws: Workspace, bp: dict, gh: GithubReader) -> Tu
 
     data_repo = org_repo("reactory-data")
     out[("data", "reactory-data")] = data_repo
+    data_inv = next((x for x in ws.repos if x.name == "reactory-data"), None)
+    data_up = data_inv.repo_name_in(ws.upstream_key) if data_inv and not data_inv.native_org else None
+    if data_repo and data_up and org.key != ws.upstream_key:
+        upstream[("data", "reactory-data")] = f"{ws.upstream.github_org}/{data_up}"
     if data_repo is None:
         problems.append(f"reactory-data is not mirrored into {org.github_org} (profile include_groups / include_repos)")
     server_repo = org_repo("reactory-express-server")
@@ -1698,10 +1728,11 @@ def resolve_build_profile_repos(ws: Workspace, bp: dict, gh: GithubReader) -> Tu
                 out[(section, key)] = None
                 continue
             owner, name = parsed
-            if owner == ws.upstream.github_org:              # REACTORY_GITHUB_ORG moves upstream URLs to the build org
-                owner = org.github_org
+            if owner == ws.upstream.github_org and org.github_org != owner:
+                upstream[(section, key)] = f"{owner}/{name}"
+                owner = org.github_org                       # REACTORY_GITHUB_ORG moves upstream URLs to the build org
             out[(section, key)] = f"{owner}/{name}"
-    return out, problems
+    return out, upstream, problems
 
 
 def cmd_build_profile(ws: Workspace, a) -> int:
@@ -1722,7 +1753,7 @@ def cmd_build_profile(ws: Workspace, a) -> int:
         return 0
 
     gh = GithubReader()
-    repos, problems = resolve_build_profile_repos(ws, bp, gh)
+    repos, upstream, problems = resolve_build_profile_repos(ws, bp, gh)
     srv = bp["server"]
 
     def current(section: str, key: str) -> str:
@@ -1735,8 +1766,11 @@ def cmd_build_profile(ws: Workspace, a) -> int:
             sys.exit(err(f"--only names keys that are not pinned: {', '.join(unknown)}"))
 
     if a.action == "check":
+        mirrored = [t for t in targets if t in upstream]
         with cf.ThreadPoolExecutor(max_workers=a.jobs) as ex:
             states = dict(zip(targets, ex.map(lambda t: gh.commit_state(repos[t], current(*t)), targets)))
+            history = dict(zip(mirrored, ex.map(lambda t: gh.mirror_history(repos[t], upstream[t]), mirrored)))
+        lagging = 0
         print(bold(f"{path}  (org {ws.orgs[bp['org']].github_org})"))
         failed = len(problems)
         for p in problems:
@@ -1750,10 +1784,16 @@ def cmd_build_profile(ws: Workspace, a) -> int:
             else:
                 failed += 1
                 print(f"  {label} {err(detail)}")
+            if history.get((section, key)) and state != "missing-repo":
+                lagging += 1
+                print(f"  {pad('', 44)} {warn('warn')}  {history[(section, key)]}  {dim(upstream[(section, key)])}")
         for w in warnings:
             print(f"  {warn('warn')}  {w}")
         apps = bp["client"]["apps"]
         print(dim(f"  {len(apps)} client app(s): {', '.join(apps)}"))
+        if lagging:
+            print(warn(f"  {lagging} mirror(s) lack upstream history: `sync --to {bp['org']} --pr`, or `bootstrap` "
+                       f"for one never imported; then `pin`"))
         print(ok("build profile ok") if failed == 0 else err(f"{failed} problem(s)"))
         return 0 if failed == 0 else 1
 
@@ -2538,7 +2578,7 @@ def build_parser(org_keys: List[str], ws_groups: List[str]) -> argparse.Argument
     s = sub.add_parser("provision", help="render repository definitions for an org's repo-management system"); common(s); to_arg(s)
     s.add_argument("--skip-existing", action="append", default=[]); s.add_argument("--out", help="write *.fragment files here instead of stdout ('auto' = enterprises/<name>/rbac)")
     s.set_defaults(fn=cmd_provision)
-    s = sub.add_parser("build-profile", help="the enterprise's build-profile.json: check (valid, every pin exists in the build org) | pin (move pins to the default branch heads)")
+    s = sub.add_parser("build-profile", help="the enterprise's build-profile.json: check (valid, every pin exists in the build org, mirrors hold upstream's head) | pin (move pins to the default branch heads)")
     s.add_argument("action", choices=["check", "pin"])
     s.add_argument("--file", help=f"build profile to read (default: enterprises/<name>/{BUILD_PROFILE_FILE})")
     s.add_argument("--only", action="append", default=[], help="limit to these pin keys (repeatable; reactory-data for the data pin)")

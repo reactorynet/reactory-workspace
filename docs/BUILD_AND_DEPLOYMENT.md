@@ -129,7 +129,11 @@ jq -r --arg app "$APP" '.client.apps[$app].values | to_entries[] | "\(.key)=\(.v
 To change it: `bin/reactory-repos build-profile pin` moves pins to the head of each repository's
 default branch (`-n` to see what would move, `--only <key>` for one). `build-profile check` confirms
 that the file is valid and that every commit exists in the build org, and lists the pins that are
-behind. Then a PR in the enterprise config repo, and a manual run of the CI workflows (section 7).
+behind. For each pin in a repository mirrored from upstream, it also warns when the mirror does not
+contain upstream's default-branch head commit: the pin may be the head of the mirror's `main` while
+that branch holds no module code at all, because the mirror is behind upstream or was created and
+never imported. `sync` (or `bootstrap`) brings the mirror level before `pin`. Then a PR in the
+enterprise config repo, and a manual run of the CI workflows (section 7).
 
 ## 3. What goes into the server image
 
