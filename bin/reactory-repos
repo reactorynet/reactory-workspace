@@ -11,7 +11,9 @@ Configuration, not code, decides the topology:
                            gitignored (like the server's src/modules): profile.json
                            (mirror org(s), protection, org-owned paths, mirrored
                            groups, enterprise-native repos, provisioning template),
-                           lock.json (written by `lock`), its templates and docs.
+                           lock.json (written by `lock`), build-profile.json (what
+                           goes into its images, checked by `build-profile`), its
+                           templates and docs.
                            `enterprise add <git-url>` clones one, `enterprise init`
                            creates one from templates/enterprise/. This repository
                            itself never names an enterprise.
@@ -36,6 +38,7 @@ Only the Python standard library is used.  Python >= 3.9.
 from __future__ import annotations
 
 import argparse
+import base64
 import concurrent.futures as cf
 import datetime as dt
 import json
@@ -1408,6 +1411,385 @@ def cmd_provision(ws: Workspace, a) -> int:
 
 
 # ----------------------------------------------------------------------------
+# build profile: what goes into an enterprise's images (docs/BUILD_AND_DEPLOYMENT.md)
+# ----------------------------------------------------------------------------
+BUILD_PROFILE_FILE = "build-profile.json"
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+ENV_NAME_RE = re.compile(r"^[A-Z_][A-Z0-9_]*$")
+CLIENT_VALUE_RE = re.compile(r"^REACT_APP_[A-Z0-9_]+$")
+# Names that look like credentials. Their values must come from the CI secret store, not from git, even when the
+# client bundle makes them public in the end.
+SECRET_NAME_RE = re.compile(r"PASSWORD|SECRET|TOKEN|PRIVATE|CREDENTIAL|_PWD")
+PIN_SECTIONS = ("modules", "clients", "plugins")
+# Parts of the server repository itself: never pinned, never installed
+BUILT_IN = {"modules": "reactory-core", "clients": "reactory"}
+REQUIRED_CLIENT_VALUES = ("REACT_APP_API_ENDPOINT", "REACT_APP_CDN", "REACT_APP_CLIENT_KEY")
+# Public catalogues in the platform repos, by pin section: (inventory repo, path in it)
+PUBLIC_CATALOGUES = {
+    "modules": ("reactory-express-server", "src/modules/available.json"),
+    "clients": ("reactory-express-server", "src/data/clientConfigs/available.json"),
+    "plugins": ("reactory-data", "plugins/available.json"),
+}
+
+
+def build_profile_path(ws: Workspace, explicit: Optional[str]) -> Path:
+    if explicit:
+        return Path(explicit).expanduser().resolve()
+    if not ws.profile_dir:
+        sys.exit(err("build-profile needs an active enterprise (--profile <name>) or --file <path>"))
+    return ws.profile_dir / BUILD_PROFILE_FILE
+
+
+def load_build_profile(path: Path) -> dict:
+    if not path.exists():
+        sys.exit(err(f"{path} not found; templates/enterprise/{BUILD_PROFILE_FILE} is a starting point"))
+    try:
+        data = json.loads(path.read_text())          # strict JSON: CI reads this file with jq
+    except json.JSONDecodeError as e:
+        sys.exit(err(f"{path}: not valid JSON ({e}). Use \"// key\" entries for comments, never // lines: "
+                     f"CI reads the file with jq"))
+    if not isinstance(data, dict):
+        sys.exit(err(f"{path}: the build profile must be a JSON object"))
+    return data
+
+
+def validate_build_profile(ws: Workspace, bp: dict) -> Tuple[List[str], List[str]]:
+    """Checks that need no network. Returns (errors, warnings)."""
+    errors: List[str] = []
+    warnings: List[str] = []
+
+    def no_comment_keys(obj: object, where: str) -> None:
+        # CI hands these objects on whole (jq '.server.pins' > pins.json), so a "// key" would become an entry
+        if isinstance(obj, dict):
+            for k in obj:
+                if k.startswith("//"):
+                    errors.append(f"{where}: comment entry \"{k}\" inside an object CI passes on; move it up a level")
+
+    if bp.get("schema") != 1:
+        errors.append("schema: must be 1")
+    org_key = bp.get("org")
+    if org_key not in ws.orgs:
+        errors.append(f"org: '{org_key}' is not an org key of profile {ws.profile_name} (known: {', '.join(ws.orgs)})")
+
+    srv = bp.get("server")
+    if not isinstance(srv, dict):
+        errors.append("server: missing")
+        srv = {}
+    for field in ("config", "env", "image"):
+        if not isinstance(srv.get(field), str) or not NAME_RE.match(srv.get(field) or ""):
+            errors.append(f"server.{field}: must be a name ([A-Za-z0-9._-])")
+    if not SHA_RE.match(str(srv.get("data", ""))):
+        errors.append("server.data: must be the full 40-character commit of reactory-data")
+
+    pins = srv.get("pins")
+    if not isinstance(pins, dict):
+        errors.append("server.pins: missing")
+        pins = {}
+    no_comment_keys(pins, "server.pins")
+    for section in pins:
+        if section not in PIN_SECTIONS and not section.startswith("//"):
+            errors.append(f"server.pins.{section}: unknown section (allowed: {', '.join(PIN_SECTIONS)})")
+    for section in PIN_SECTIONS:
+        entries = pins.get(section, {})
+        if not isinstance(entries, dict):
+            errors.append(f"server.pins.{section}: must map keys to commits")
+            continue
+        no_comment_keys(entries, f"server.pins.{section}")
+        for key, sha in entries.items():
+            if key.startswith("//"):
+                continue
+            if key == BUILT_IN.get(section):
+                errors.append(f"server.pins.{section}.{key}: part of the server repository; do not pin it")
+            elif not NAME_RE.match(key):
+                errors.append(f"server.pins.{section}: invalid key '{key}'")
+            if not isinstance(sha, str) or not SHA_RE.match(sha):
+                errors.append(f"server.pins.{section}.{key}: must be a full 40-character commit")
+
+    cats = srv.get("catalogues", {})
+    if not isinstance(cats, dict):
+        errors.append("server.catalogues: must be an object")
+        cats = {}
+    for section, entries in cats.items():
+        if section.startswith("//"):
+            continue
+        if section not in PIN_SECTIONS:
+            errors.append(f"server.catalogues.{section}: unknown section (allowed: {', '.join(PIN_SECTIONS)})")
+            continue
+        if not isinstance(entries, list):
+            errors.append(f"server.catalogues.{section}: must be a list of catalogue entries")
+            continue
+        needed = ("key", "git") + (("id", "fqn", "moduleEntry") if section == "modules" else ())
+        for i, entry in enumerate(entries):
+            if not isinstance(entry, dict):
+                errors.append(f"server.catalogues.{section}[{i}]: must be an object")
+                continue
+            missing = [f for f in needed if not entry.get(f)]
+            if missing:
+                errors.append(f"server.catalogues.{section}[{i}] ({entry.get('key', '?')}): missing {', '.join(missing)}")
+
+    build_env = srv.get("build_env", {})
+    if not isinstance(build_env, dict):
+        errors.append("server.build_env: must be an object")
+        build_env = {}
+    no_comment_keys(build_env, "server.build_env")
+    for k, v in build_env.items():
+        if not ENV_NAME_RE.match(k):
+            errors.append(f"server.build_env.{k}: not an environment variable name")
+        elif SECRET_NAME_RE.search(k):
+            errors.append(f"server.build_env.{k}: looks like a credential; the build env file must hold none")
+        if not isinstance(v, str):
+            errors.append(f"server.build_env.{k}: values are strings")
+
+    enabled_clients = {BUILT_IN["clients"]} | set((pins.get("clients") or {}) if isinstance(pins.get("clients"), dict) else {})
+    apps = (bp.get("client") or {}).get("apps")
+    if not isinstance(apps, dict) or not apps:
+        errors.append("client.apps: missing or empty")
+        apps = {}
+    no_comment_keys(apps, "client.apps")
+    images = {srv.get("image")}
+    for app, spec in apps.items():
+        where = f"client.apps.{app}"
+        if not NAME_RE.match(app):
+            errors.append(f"{where}: invalid app key")
+        if not isinstance(spec, dict):
+            errors.append(f"{where}: must be an object")
+            continue
+        for field in ("env", "image"):
+            if not isinstance(spec.get(field), str) or not NAME_RE.match(spec.get(field) or ""):
+                errors.append(f"{where}.{field}: must be a name ([A-Za-z0-9._-])")
+        if spec.get("image") in images:
+            errors.append(f"{where}.image: '{spec.get('image')}' is already used by another image")
+        images.add(spec.get("image"))
+        values = spec.get("values")
+        if not isinstance(values, dict):
+            errors.append(f"{where}.values: missing")
+            values = {}
+        secrets = spec.get("ci_secrets", {})
+        if not isinstance(secrets, dict):
+            errors.append(f"{where}.ci_secrets: must map REACT_APP_* names to CI secret names")
+            secrets = {}
+        no_comment_keys(values, f"{where}.values")
+        no_comment_keys(secrets, f"{where}.ci_secrets")
+        for k, v in values.items():
+            if not CLIENT_VALUE_RE.match(k):
+                errors.append(f"{where}.values.{k}: only REACT_APP_* values are compiled into the client")
+            elif SECRET_NAME_RE.search(k):
+                errors.append(f"{where}.values.{k}: looks like a credential; name the CI secret in ci_secrets instead")
+            if not isinstance(v, str):
+                errors.append(f"{where}.values.{k}: values are strings")
+            elif "\n" in v:
+                errors.append(f"{where}.values.{k}: no line breaks in env values")
+        for k, secret in secrets.items():
+            if not CLIENT_VALUE_RE.match(k):
+                errors.append(f"{where}.ci_secrets.{k}: only REACT_APP_* values are compiled into the client")
+            if not isinstance(secret, str) or not ENV_NAME_RE.match(secret):
+                errors.append(f"{where}.ci_secrets.{k}: '{secret}' is not a CI secret name")
+            if k in values:
+                errors.append(f"{where}: {k} is both a value and a CI secret")
+        for k in REQUIRED_CLIENT_VALUES:
+            if k not in values:
+                errors.append(f"{where}.values: {k} is required")
+        key = values.get("REACT_APP_CLIENT_KEY")
+        if key and key not in enabled_clients:
+            errors.append(f"{where}: REACT_APP_CLIENT_KEY '{key}' is not an enabled client config "
+                          f"(enabled: {', '.join(sorted(enabled_clients))})")
+        for k in ("REACT_APP_API_ENDPOINT", "REACT_APP_CDN"):
+            v = values.get(k)
+            if isinstance(v, str) and not v.startswith("https://"):
+                warnings.append(f"{where}.values.{k}: '{v}' is not https")
+    return errors, warnings
+
+
+def parse_github_url(url: str) -> Optional[Tuple[str, str]]:
+    m = re.match(r"^(?:git@[^:]+:|https://[^/]+/|ssh://git@[^/]+/)([^/]+)/(.+?)(?:\.git)?/?$", url.strip())
+    return (m.group(1), m.group(2)) if m else None
+
+
+class GithubReader:
+    """Read-only GitHub lookups for the build profile, cached."""
+
+    def __init__(self) -> None:
+        self.repos: Dict[str, Optional[dict]] = {}
+
+    def repo(self, full: str) -> Optional[dict]:
+        if full not in self.repos:
+            status, data = gh_api("GET", f"repos/{full}")
+            self.repos[full] = data if status == 200 and isinstance(data, dict) else None
+        return self.repos[full]
+
+    def file_json(self, full: str, path: str, ref: Optional[str]) -> Optional[object]:
+        q = f"?ref={ref}" if ref else ""
+        status, data = gh_api("GET", f"repos/{full}/contents/{path}{q}")
+        if status != 200 or not isinstance(data, dict) or "content" not in data:
+            return None
+        try:
+            return json.loads(base64.b64decode(data["content"]).decode())
+        except (ValueError, json.JSONDecodeError):
+            return None
+
+    def commit_state(self, full: str, sha: str) -> Tuple[str, str]:
+        """('ok' | 'behind' | 'off-branch' | 'missing-commit' | 'missing-repo', detail)"""
+        info = self.repo(full)
+        if info is None:
+            return "missing-repo", f"{full} not found (or no access)"
+        branch = info.get("default_branch", "main")
+        status, data = gh_api("GET", f"repos/{full}/compare/{sha}...{branch}")
+        if status in (404, 422):
+            return "missing-commit", f"{sha[:12]} is not in {full}"
+        if status != 200 or not isinstance(data, dict):
+            return "error", api_msg(data)
+        if data.get("behind_by", 0) > 0:
+            return "off-branch", f"{sha[:12]} is not on {branch}"
+        if data.get("ahead_by", 0) > 0:
+            return "behind", f"{data['ahead_by']} commit(s) behind {branch}"
+        return "ok", f"head of {branch}"
+
+    def head(self, full: str) -> Optional[str]:
+        info = self.repo(full)
+        if info is None:
+            return None
+        status, data = gh_api("GET", f"repos/{full}/commits/{info.get('default_branch', 'main')}")
+        return data.get("sha") if status == 200 and isinstance(data, dict) else None
+
+
+def resolve_build_profile_repos(ws: Workspace, bp: dict, gh: GithubReader) -> Tuple[Dict[Tuple[str, str], Optional[str]], List[str]]:
+    """Map every pin ((section, key), and ('data', 'reactory-data')) to owner/repo in the build org, the way CI does:
+    the public catalogue, overlaid by the profile's catalogues, with upstream URLs moved to the build org."""
+    org = ws.orgs[bp["org"]]
+    srv = bp["server"]
+    problems: List[str] = []
+    out: Dict[Tuple[str, str], Optional[str]] = {}
+
+    def org_repo(inventory_name: str) -> Optional[str]:
+        r = next((x for x in ws.repos if x.name == inventory_name), None)
+        name = r.repo_name_in(org.key) if r else None
+        return f"{org.github_org}/{name}" if name else None
+
+    data_repo = org_repo("reactory-data")
+    out[("data", "reactory-data")] = data_repo
+    if data_repo is None:
+        problems.append(f"reactory-data is not mirrored into {org.github_org} (profile include_groups / include_repos)")
+    server_repo = org_repo("reactory-express-server")
+    for section in PIN_SECTIONS:
+        entries = srv["pins"].get(section) or {}
+        if not entries:
+            continue
+        inv_name, path = PUBLIC_CATALOGUES[section]
+        source, ref = (server_repo, None) if inv_name == "reactory-express-server" else (data_repo, srv["data"])
+        catalogue: Dict[str, dict] = {}
+        public = gh.file_json(source, path, ref) if source else None
+        if public is None and source and ref:
+            public = gh.file_json(source, path, None)       # a data pin that is not there yet (first `pin`)
+        for entry in public if isinstance(public, list) else []:
+            if isinstance(entry, dict) and entry.get("key"):
+                catalogue[entry["key"]] = entry
+        for entry in srv.get("catalogues", {}).get(section, []) or []:
+            catalogue[entry["key"]] = entry                  # private entries win, as in install-modules.sh
+        for key in entries:
+            entry = catalogue.get(key)
+            if entry is None:
+                problems.append(f"{section}.{key}: in no catalogue ({source or '?'}:{path}, server.catalogues.{section})")
+                out[(section, key)] = None
+                continue
+            parsed = parse_github_url(entry.get("git", ""))
+            if parsed is None:
+                problems.append(f"{section}.{key}: cannot read the git URL '{entry.get('git')}'")
+                out[(section, key)] = None
+                continue
+            owner, name = parsed
+            if owner == ws.upstream.github_org:              # REACTORY_GITHUB_ORG moves upstream URLs to the build org
+                owner = org.github_org
+            out[(section, key)] = f"{owner}/{name}"
+    return out, problems
+
+
+def cmd_build_profile(ws: Workspace, a) -> int:
+    path = build_profile_path(ws, a.file)
+    bp = load_build_profile(path)
+    errors, warnings = validate_build_profile(ws, bp)
+    if errors:
+        print(bold(f"{path}"))
+        for e in errors:
+            print(f"  {err('error')} {e}")
+        for w in warnings:
+            print(f"  {warn('warn')}  {w}")
+        return 1
+    if a.action == "check" and a.offline:
+        for w in warnings:
+            print(f"  {warn('warn')}  {w}")
+        print(ok(f"{path.name}: valid (offline: commits not checked)"))
+        return 0
+
+    gh = GithubReader()
+    repos, problems = resolve_build_profile_repos(ws, bp, gh)
+    srv = bp["server"]
+
+    def current(section: str, key: str) -> str:
+        return srv["data"] if section == "data" else srv["pins"][section][key]
+
+    targets = [(s, k) for (s, k) in repos if repos[(s, k)] and (not a.only or k in a.only)]
+    if a.only:
+        unknown = sorted(set(a.only) - {k for _, k in repos})
+        if unknown:
+            sys.exit(err(f"--only names keys that are not pinned: {', '.join(unknown)}"))
+
+    if a.action == "check":
+        with cf.ThreadPoolExecutor(max_workers=a.jobs) as ex:
+            states = dict(zip(targets, ex.map(lambda t: gh.commit_state(repos[t], current(*t)), targets)))
+        print(bold(f"{path}  (org {ws.orgs[bp['org']].github_org})"))
+        failed = len(problems)
+        for p in problems:
+            print(f"  {err('error')} {p}")
+        for (section, key), (state, detail) in sorted(states.items()):
+            label = pad(f"{section}.{key}", 44)
+            if state == "ok":
+                print(f"  {label} {ok(detail)}")
+            elif state == "behind":
+                print(f"  {label} {warn(detail)}  {dim(repos[(section, key)])}")
+            else:
+                failed += 1
+                print(f"  {label} {err(detail)}")
+        for w in warnings:
+            print(f"  {warn('warn')}  {w}")
+        apps = bp["client"]["apps"]
+        print(dim(f"  {len(apps)} client app(s): {', '.join(apps)}"))
+        print(ok("build profile ok") if failed == 0 else err(f"{failed} problem(s)"))
+        return 0 if failed == 0 else 1
+
+    # pin: move each pin to the head of its repository's default branch
+    for p in problems:
+        print(f"  {warn('skip')}  {p}")
+    with cf.ThreadPoolExecutor(max_workers=a.jobs) as ex:
+        heads = dict(zip(targets, ex.map(lambda t: gh.head(repos[t]), targets)))
+    changed = 0
+    for (section, key), head in sorted(heads.items()):
+        label = pad(f"{section}.{key}", 44)
+        old = current(section, key)
+        if head is None:
+            why = "not found (or no access)" if gh.repo(repos[(section, key)]) is None else "default branch unreadable"
+            print(f"  {label} {err(repos[(section, key)] + ': ' + why)}")
+            continue
+        if head == old:
+            print(f"  {label} {dim('unchanged ' + old[:12])}")
+            continue
+        changed += 1
+        print(f"  {label} {old[:12]} -> {ok(head[:12])}")
+        if section == "data":
+            srv["data"] = head
+        else:
+            srv["pins"][section][key] = head
+    if changed and not a.dry_run:
+        path.write_text(json.dumps(bp, indent=2, ensure_ascii=False) + "\n")
+        print(ok(f"wrote {path} ({changed} pin(s) moved); run `build-profile check`, then commit"))
+    elif changed:
+        print(dim(f"dry run: {changed} pin(s) would move"))
+    else:
+        print(ok("every pin is at its default branch head"))
+    return 0
+
+
+# ----------------------------------------------------------------------------
 # security policy: audit / harden / seed an organisation's repositories
 # ----------------------------------------------------------------------------
 class GhError(Exception):
@@ -2156,6 +2538,13 @@ def build_parser(org_keys: List[str], ws_groups: List[str]) -> argparse.Argument
     s = sub.add_parser("provision", help="render repository definitions for an org's repo-management system"); common(s); to_arg(s)
     s.add_argument("--skip-existing", action="append", default=[]); s.add_argument("--out", help="write *.fragment files here instead of stdout ('auto' = enterprises/<name>/rbac)")
     s.set_defaults(fn=cmd_provision)
+    s = sub.add_parser("build-profile", help="the enterprise's build-profile.json: check (valid, every pin exists in the build org) | pin (move pins to the default branch heads)")
+    s.add_argument("action", choices=["check", "pin"])
+    s.add_argument("--file", help=f"build profile to read (default: enterprises/<name>/{BUILD_PROFILE_FILE})")
+    s.add_argument("--only", action="append", default=[], help="limit to these pin keys (repeatable; reactory-data for the data pin)")
+    s.add_argument("--offline", action="store_true", help="check: validate the file only, no GitHub calls")
+    s.add_argument("-n", "--dry-run", action="store_true", help="pin: show what would move, write nothing")
+    s.add_argument("-j", "--jobs", type=int, default=8); s.set_defaults(fn=cmd_build_profile)
     s = sub.add_parser("enterprise", help="enterprise configuration repos under enterprises/: list | add <git-url> | init <name>")
     s.add_argument("action", choices=["list", "add", "init"]); s.add_argument("arg", nargs="?", help="git URL (add) or name (init)")
     s.add_argument("--name", help="folder name for add (default: repo name without a reactory-workspace- prefix)"); s.set_defaults(fn=cmd_enterprise)

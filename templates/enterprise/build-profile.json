@@ -1,0 +1,82 @@
+{
+  "// about": "Build profile: what goes into this enterprise's server and client images (reactory-workspace docs/BUILD_AND_DEPLOYMENT.md). The mirrors' CI workflows read it with jq, so it is strict JSON: comments are \"// key\" entries, and only at the levels where they are now. Everything here ends up in an image or in public JavaScript, so it never holds a secret. Check it with `bin/reactory-repos build-profile check`; move every pin to its default branch head with `build-profile pin`.",
+  "schema": 1,
+
+  "// org": "The org key (profile.json `orgs`) whose repositories CI checks out. Every commit below must exist there.",
+  "org": "acme",
+
+  "server": {
+    "// config, env": "bin/build.sh <config> <env>. The config id is also the image's top folder (/<config>/reactory-express-server), and CI writes the build env file to config/<config>/.env.<env>.",
+    "config": "reactory",
+    "env": "prd",
+    "// image": "Registry repository name of the server image.",
+    "image": "reactory-express-server",
+
+    "// data": "Commit of reactory-data. Themes, content, i18n, fonts and the plugin catalogue come from it.",
+    "data": "0000000000000000000000000000000000000000",
+
+    "// pins": "Handed to `bin/install-modules.sh --pins` as it is: key -> full commit. reactory-core and the reactory client config are part of the server repository and are never pinned. The pinned modules and client configs are also what the image enables (`--enabled <config>`).",
+    "pins": {
+      "modules": {
+        "reactory-reactor": "0000000000000000000000000000000000000000",
+        "reactory-acme-module": "0000000000000000000000000000000000000000"
+      },
+      "clients": {
+        "acme": "0000000000000000000000000000000000000000"
+      },
+      "plugins": {
+        "reactory-client-core": "0000000000000000000000000000000000000000"
+      }
+    },
+
+    "// catalogues": "Entries CI writes to the private catalogues (available-private.json) before installing, for keys the public catalogues lack or that must come from somewhere else. A private entry wins over a public one with the same key. Same shape as the public catalogues; a module entry needs id, key, fqn, moduleEntry and git. URLs in the upstream org are moved to the build org, as REACTORY_GITHUB_ORG does.",
+    "catalogues": {
+      "modules": [
+        {
+          "id": "reactory-acme-module",
+          "name": "Reactory Acme Module",
+          "key": "reactory-acme-module",
+          "fqn": "acme.ReactoryAcmeModule@1.0.0",
+          "moduleEntry": "reactory-acme-module/index.ts",
+          "license": "commercial",
+          "git": "git@github.com:acme-engineering/reactory-acme-module.git"
+        }
+      ],
+      "clients": [
+        {
+          "key": "acme",
+          "git": "git@github.com:acme-engineering/acme-tenant.git"
+        }
+      ],
+      "plugins": []
+    },
+
+    "// build_env": "Extra non-secret values for the build env file. CI adds the paths and the enabled lists itself.",
+    "build_env": {}
+  },
+
+  "client": {
+    "// apps": "One client image per app. The app key is the client's config/env/<key> folder. `values` are compiled into public JavaScript. REACT_APP_CLIENT_KEY must be an enabled client config, and REACT_APP_CLIENT_PUBLIC_KEY the same value the server gets for that tenant. `ci_secrets` maps a value that must not live in git to the name of the CI secret that holds it (it is still public once compiled in). A change here needs a new client build; a change to the API host needs one for every app.",
+    "apps": {
+      "acme": {
+        "env": "prd",
+        "image": "reactory-pwa-client-acme",
+        "values": {
+          "REACT_APP_API_ENDPOINT": "https://api.acme.example",
+          "REACT_APP_CDN": "https://api.acme.example/cdn",
+          "REACT_APP_CLIENT_KEY": "acme",
+          "REACT_APP_CLIENT_PUBLIC_KEY": "0000000000000000000000000000000000000000000000000000000000000000",
+          "REACT_APP_TITLE": "Acme",
+          "REACT_APP_SHORTNAME": "Acme",
+          "REACT_APP_THEME": "acme",
+          "REACT_APP_THEME_PRIMARY": "#1a2049",
+          "REACT_APP_THEME_BG": "#464775",
+          "REACT_APP_ANONUSER_EMAIL": "anon@acme.example"
+        },
+        "ci_secrets": {
+          "REACT_APP_ANONUSER_PASSWORD": "REACTORY_ANONUSER_PASSWORD"
+        }
+      }
+    }
+  }
+}

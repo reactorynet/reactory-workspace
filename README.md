@@ -26,7 +26,7 @@ Reactory server keeps modules under `src/modules/`.
 | `repos.json` | **Platform inventory**: every git repository in a checkout (path, kind root / submodule / nested, parent, groups) and the upstream org. Enterprise-neutral. |
 | `enterprises/<name>/` | **Enterprise configuration repos**, gitignored, one git repo each: `profile.json` (mirror org(s), protection, org-owned paths, mirrored groups and single repos, enterprise-native repos, provisioning), `lock.json`, provisioning templates, rendered fragments, docs. `enterprise add <git-url>` clones one; `enterprise init <name>` creates one from `templates/enterprise/`. |
 | `policies/<name>.json` | **GitHub security policy** for an org: org settings, repo settings, branch protection, Actions permissions, baseline files. `public-upstream.json` is applied to reactorynet by `audit` / `harden` / `seed`. |
-| `templates/enterprise/` | Skeleton of an enterprise configuration repo: commented `profile.json`, example provisioning template, README. |
+| `templates/enterprise/` | Skeleton of an enterprise configuration repo: commented `profile.json`, example `build-profile.json` (what goes into the enterprise's images), example provisioning template, README. |
 | `templates/upstream/` | Baseline files `seed` adds to upstream repos: `SECURITY.md`, `CODEOWNERS`, `dependabot.yml`, CodeQL, dependency review, Scorecard (SHA-pinned). The three workflows honour two repository variables, for a mirror or fork that runs CI on its own runners: `CI_RUNNER` picks the runner of CodeQL and dependency review (default `ubuntu-latest`; Scorecard must stay on a GitHub-hosted runner), and `UPSTREAM_SECURITY_WORKFLOWS=off` skips all three. |
 | `templates/github/sync-upstream.yaml` | Optional scheduled Action for the enterprise side that opens upstream-sync PRs. |
 | `locks/upstream.lock.json` | SHA pin per repo when no enterprise is selected (with one, the lock is `enterprises/<name>/lock.json`). |
@@ -103,6 +103,25 @@ It never merges or rebases:
   submodule. Bump the pin in the parent with a PR, or pass `--move-pinned`.
 - **`--from <org>`** fast-forwards default branches to that org's default
   branch instead of each branch's upstream. Feature branches are skipped.
+
+### The build profile
+
+`enterprises/<name>/build-profile.json` says what goes into the enterprise's
+server and client images: module, client config, plugin and data commits, and
+each client app's public build values. The format and how CI reads it are in
+[docs/BUILD_AND_DEPLOYMENT.md §2](docs/BUILD_AND_DEPLOYMENT.md#2-the-build-profile).
+
+```bash
+bin/reactory-repos build-profile check            # valid, and every pinned commit exists in the build org
+bin/reactory-repos build-profile pin -n           # which pins are behind their default branch
+bin/reactory-repos build-profile pin              # ... move them, then check, commit and open a PR
+bin/reactory-repos build-profile pin --only reactory-reactor   # one pin
+```
+
+`check --offline` validates the file without calling GitHub. Both read the
+repositories in the org the profile names, the way CI resolves them: the
+public catalogue, the profile's own catalogue entries on top, and upstream
+URLs moved to that org.
 
 ### Fresh machine
 

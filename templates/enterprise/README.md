@@ -9,6 +9,7 @@ inside reactory-workspace and must never be committed there.
 |---|---|
 | `profile.json` | Mirror org(s), protection, org-owned paths, mirrored groups, native repos, provisioning |
 | `lock.json` | Written by `lock`; consumed by `clone --locked` / `checkout-lock` |
+| `build-profile.json` | What goes into this enterprise's images: pinned modules, client configs, plugins and data, and the client apps' public build values. Read by the mirrors' CI; `build-profile check` / `pin` |
 |  `templates/provisioning.yaml` | Rendered by `provision --to <org>`; adapt to your repo-management system |
 | `rbac/` | Rendered fragments (`provision --to <org> --out auto`) |
 | `docs/` | Your decision records |
